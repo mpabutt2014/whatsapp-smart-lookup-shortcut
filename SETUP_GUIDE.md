@@ -40,6 +40,7 @@ This folder contains your **100% free, zero-API-key, zero-setup, Apple-signed iP
   - **🌍 Change Country Code** → Swap calling code in 1 tap without re-typing
   - **👤 Save to Contacts** → Native vCard 3.0 (`.vcf`) sheet (*Create New Contact* / *Add to Existing Contact*)
   - **🔗 Copy `wa.me` Link** → Copies `https://wa.me/<number>` to clipboard
+  - **🔄 Check for Update** → Checks GitHub (`version.json`) immediately and opens the 1-tap **Replace** screen if a newer release is available *(in addition to the automatic silent once-per-day check)*
 - **Explicit WhatsApp Account Switcher:**
   - **💼 WhatsApp Business** (`whatsapp-smb://send?phone=...`)
   - **💚 Normal WhatsApp** (`whatsapp-consumer://send?phone=...`)

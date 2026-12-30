@@ -1,0 +1,6 @@
+{
+  "version": "1.1.0",
+  "release_date": "2026-12-30",
+  "notes": "Added built-in GitHub self-updater: silent once-per-day update check, manual 'Check for Update' button, and 1-tap Replace on iPhone.",
+  "download_url": "https://github.com/mpabutt2014/whatsapp-smart-lookup-shortcut/releases/latest/download/WhatsApp_Smart_Lookup.shortcut"
+}

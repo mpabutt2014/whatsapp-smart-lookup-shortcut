@@ -36,8 +36,22 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
+
+# Release / Self-Updater Constants (Single Source of Truth)
+DEFAULT_VERSION = "1.1.0"
+DEFAULT_RELEASE_NOTES = (
+    "Added built-in GitHub self-updater: silent once-per-day update check, "
+    "manual 'Check for Update' button, and 1-tap Replace on iPhone."
+)
+GITHUB_REPO = "mpabutt2014/whatsapp-smart-lookup-shortcut"
+VERSION_MANIFEST_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
+LATEST_SHORTCUT_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/WhatsApp_Smart_Lookup.shortcut"
+SEMVER_REGEX = r"^[0-9]+\.[0-9]+\.[0-9]+$"
+TRUSTED_DOWNLOAD_URL_REGEX = rf"^https://github\.com/{re.escape(GITHUB_REPO)}/.+\.shortcut$"
+UPDATE_CACHE_PATH = "WhatsAppSmartLookup/last_check.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +706,46 @@ class ShortcutBuilder:
         )
         return output_ref(uid, output_name)
 
+    def current_date_short(self, output_name: str = "TodayDate") -> dict[str, Any]:
+        date_uid = self.add(
+            "is.workflow.actions.date",
+            {"WFDateActionMode": "Current Date"},
+            output_name="CurrentDateRaw",
+        )
+        fmt_uid = self.add(
+            "is.workflow.actions.format.date",
+            {
+                "WFDate": token_string([output_ref(date_uid, "CurrentDateRaw")]),
+                "WFDateFormatStyle": "Short",
+                "WFTimeFormatStyle": "None",
+            },
+            output_name=output_name,
+        )
+        return output_ref(fmt_uid, output_name)
+
+    def get_file_silent(self, rel_path: str, output_name: str = "CachedFile") -> dict[str, Any]:
+        uid = self.add(
+            "is.workflow.actions.documentpicker.open",
+            {
+                "WFGetFilePath": rel_path,
+                "WFFileErrorIfNotFound": False,
+                "WFShowFilePicker": False,
+            },
+            output_name=output_name,
+        )
+        return output_ref(uid, output_name)
+
+    def save_file_silent(self, input_ref: dict[str, Any], rel_path: str) -> None:
+        self.add(
+            "is.workflow.actions.documentpicker.save",
+            {
+                "WFInput": token_attachment(input_ref),
+                "WFAskWhereToSave": False,
+                "WFFileDestinationPath": rel_path,
+                "WFSaveFileOverwrite": True,
+            },
+        )
+
     def download_url(
         self,
         url_parts: list[str | dict[str, Any]],
@@ -794,7 +848,7 @@ class ShortcutBuilder:
         self,
         input_ref: dict[str, Any],
         condition: int,
-        compare_str: str | None = None,
+        compare_str: str | list[str | dict[str, Any]] | None = None,
     ) -> str:
         group_id = new_uuid()
         params: dict[str, Any] = {
@@ -807,7 +861,9 @@ class ShortcutBuilder:
             },
         }
         if compare_str is not None:
-            params["WFConditionalActionString"] = compare_str
+            params["WFConditionalActionString"] = (
+                compare_str if isinstance(compare_str, str) else token_string(compare_str)
+            )
         self.add("is.workflow.actions.conditional", params)
         return group_id
 
@@ -853,15 +909,113 @@ class ShortcutBuilder:
 # ---------------------------------------------------------------------------
 # Modular Workflow Stage Builders (100% Free, Zero-Config, Zero API Keys)
 # ---------------------------------------------------------------------------
-def add_header_comment(sb: ShortcutBuilder) -> None:
+def add_header_comment(sb: ShortcutBuilder, version: str) -> None:
     sb.comment(
-        "WhatsApp Smart Lookup & Launcher — 100% Free & Zero-Config\n"
-        "----------------------------------------------------------\n"
+        f"WhatsApp Smart Lookup & Launcher v{version} — 100% Free & Zero-Config\n"
+        "-----------------------------------------------------------------------\n"
         "• No API keys, no subscriptions, and no default country setup required.\n"
         "• Automatically detects your country code for local numbers.\n"
         "• Validates per-country E.164 digit length offline to catch typos.\n"
+        "• Built-in GitHub self-updater (silent once-per-day check + manual button).\n"
         "• Lets you choose WhatsApp Business or Normal WhatsApp for Chat or Call."
     )
+
+
+def _add_remote_update_check_body(sb: ShortcutBuilder, version: str, interactive: bool) -> None:
+    """
+    Fetch version.json from GitHub CDN (raw.githubusercontent.com — no 60/hr API rate limit),
+    validate SemVer & trusted GitHub download URL, and prompt for 1-tap Replace if newer.
+    """
+    tag = "ManualUpd" if interactive else "AutoUpd"
+    manifest_raw = sb.download_url(
+        url_parts=[VERSION_MANIFEST_URL],
+        method="GET",
+        headers=[("Accept", "application/json")],
+        output_name=f"{tag}ManifestRaw",
+    )
+    manifest_dict = sb.detect_dictionary(manifest_raw, output_name=f"{tag}ManifestDict")
+    rem_ver = sb.get_dict_value(manifest_dict, "version", output_name=f"{tag}RemoteVersion")
+    rem_notes = sb.get_dict_value(manifest_dict, "notes", output_name=f"{tag}RemoteNotes")
+    rem_url = sb.get_dict_value(manifest_dict, "download_url", output_name=f"{tag}RemoteURL")
+
+    # Guard against captive-portal HTML or untrusted redirect URLs
+    ver_ok = sb.match_text(rem_ver, SEMVER_REGEX, output_name=f"{tag}SemVerOK")
+    url_ok = sb.match_text(rem_url, TRUSTED_DOWNLOAD_URL_REGEX, output_name=f"{tag}TrustedURLOK")
+
+    g_vok = sb.if_start(ver_ok, COND_HAS_ANY_VALUE)
+    g_uok = sb.if_start(url_ok, COND_HAS_ANY_VALUE)
+    g_same = sb.if_start(rem_ver, COND_EQUALS, compare_str=version)
+    if interactive:
+        sb.alert(
+            title="✅ You're Up to Date!",
+            message=f"WhatsApp Smart Lookup v{version} is the latest version.",
+            show_cancel=False,
+        )
+        sb.stop_shortcut()
+    sb.if_else(g_same)
+    m_upd = sb.menu_start(
+        prompt=[
+            f"🚀 Update Available!\nInstalled: v{version} → Latest: v",
+            rem_ver,
+            "\n\nWhat's New:\n",
+            rem_notes,
+            "\n\nTap 'Install Update' then choose 'Replace' in Shortcuts.",
+        ],
+        items=[
+            "⬇️ Install Update (Tap 'Replace')",
+            "⏭️ Later",
+        ],
+    )
+    sb.menu_case(m_upd, "⬇️ Install Update (Tap 'Replace')")
+    sb.open_url([rem_url])
+    sb.stop_shortcut()
+    sb.menu_case(m_upd, "⏭️ Later")
+    if interactive:
+        sb.stop_shortcut()
+    sb.menu_end(m_upd)
+    sb.if_end(g_same)
+
+    if interactive:
+        sb.if_else(g_uok)
+        sb.alert(
+            title="⚠️ Update Check Failed",
+            message=f"Received an invalid download link from GitHub.\nCurrent version: v{version}",
+            show_cancel=False,
+        )
+        sb.stop_shortcut()
+    sb.if_end(g_uok)
+
+    if interactive:
+        sb.if_else(g_vok)
+        sb.alert(
+            title="⚠️ Update Check Failed",
+            message=f"Could not read release info from GitHub right now.\nCurrent version: v{version}",
+            show_cancel=False,
+        )
+        sb.stop_shortcut()
+    sb.if_end(g_vok)
+
+
+def add_auto_daily_update_stage(sb: ShortcutBuilder, version: str) -> None:
+    sb.comment(
+        "Stage 0: Silent once-per-day GitHub update check (0ms skip if already checked today or offline)."
+    )
+    today_ref = sb.current_date_short(output_name="TodayShortDate")
+    sb.set_variable("TodayShortDate", today_ref)
+
+    last_file = sb.get_file_silent(UPDATE_CACHE_PATH, output_name="LastUpdateCheckFile")
+    last_text = sb.text([last_file], output_name="LastUpdateCheckDate")
+
+    g_checked = sb.if_start(last_text, COND_EQUALS, compare_str=[var_ref("TodayShortDate")])
+    # Already checked today -> 0ms skip!
+    sb.if_else(g_checked)
+    ext_ip = sb.get_external_ip(output_name="ExternalIPForUpdate")
+    g_online = sb.if_start(ext_ip, COND_HAS_ANY_VALUE)
+    today_file_text = sb.text([var_ref("TodayShortDate")], output_name="TodayDateToSave")
+    sb.save_file_silent(today_file_text, UPDATE_CACHE_PATH)
+    _add_remote_update_check_body(sb, version=version, interactive=False)
+    sb.if_end(g_online)
+    sb.if_end(g_checked)
 
 
 def add_smart_input_stage(sb: ShortcutBuilder) -> None:
@@ -1161,7 +1315,7 @@ def _add_change_country_code_flow(sb: ShortcutBuilder) -> None:
     sb.menu_end(m_next)
 
 
-def add_action_menu_stage(sb: ShortcutBuilder) -> None:
+def add_action_menu_stage(sb: ShortcutBuilder, version: str) -> None:
     sb.comment("Stage 5: Interactive prompt showing status badge, country, formatted number, and actions.")
     sb.set_text_var("ChosenAction", "")
     sb.set_text_var("EncodedMessage", "")
@@ -1186,6 +1340,7 @@ def add_action_menu_stage(sb: ShortcutBuilder) -> None:
             "🌍 Change Country Code",
             "👤 Save to Contacts",
             "🔗 Copy wa.me Link",
+            "🔄 Check for Update",
             "❌ Cancel",
         ],
     )
@@ -1257,6 +1412,19 @@ def add_action_menu_stage(sb: ShortcutBuilder) -> None:
     )
     sb.stop_shortcut()
 
+    sb.menu_case(m_main, "🔄 Check for Update")
+    manual_ip = sb.get_external_ip(output_name="ExternalIPForManualUpdate")
+    g_monline = sb.if_start(manual_ip, COND_HAS_ANY_VALUE)
+    _add_remote_update_check_body(sb, version=version, interactive=True)
+    sb.if_else(g_monline)
+    sb.alert(
+        title="📴 Offline",
+        message=f"Connect to the internet to check for updates.\nInstalled version: v{version}",
+        show_cancel=False,
+    )
+    sb.stop_shortcut()
+    sb.if_end(g_monline)
+
     sb.menu_case(m_main, "❌ Cancel")
     sb.stop_shortcut()
     sb.menu_end(m_main)
@@ -1327,15 +1495,16 @@ def add_account_launcher_stage(sb: ShortcutBuilder) -> None:
     sb.if_end(g_launch)
 
 
-def build_whatsapp_shortcut() -> dict[str, Any]:
+def build_whatsapp_shortcut(version: str = DEFAULT_VERSION) -> dict[str, Any]:
     sb = ShortcutBuilder()
-    add_header_comment(sb)
+    add_header_comment(sb, version=version)
+    add_auto_daily_update_stage(sb, version=version)
     add_smart_input_stage(sb)
     add_embedded_maps_stage(sb)
     add_numeral_and_classify_stage(sb)
     add_auto_country_code_stage(sb)
     add_validate_and_format_stage(sb)
-    add_action_menu_stage(sb)
+    add_action_menu_stage(sb, version=version)
     add_account_launcher_stage(sb)
 
     return {
@@ -1506,8 +1675,18 @@ def validate_shortcut_structure(shortcut: dict[str, Any]) -> None:
     assert not stack, f"Unclosed control-flow blocks: {stack}"
 
 
-def run_tests() -> None:
-    print("Running 100% Free Edition unit tests & structural validation...")
+def build_version_manifest(version: str, notes: str) -> dict[str, str]:
+    assert re.fullmatch(SEMVER_REGEX, version), f"Invalid SemVer version: {version!r}"
+    return {
+        "version": version,
+        "release_date": date.today().isoformat(),
+        "notes": notes,
+        "download_url": LATEST_SHORTCUT_URL,
+    }
+
+
+def run_tests(version: str = DEFAULT_VERSION, notes: str = DEFAULT_RELEASE_NOTES) -> None:
+    print("Running 100% Free Edition + Self-Updater unit tests & structural validation...")
 
     cases: list[tuple[str, str | None, str | None, str, str, bool]] = [
         # (raw_input, device_country, ip_geo_code, expected_clean, expected_country_substr, expected_exact_len_ok)
@@ -1569,7 +1748,18 @@ def run_tests() -> None:
     assert not re.search(CLIPBOARD_PHONE_REGEX, "         ")
     assert not re.search(CLIPBOARD_PHONE_REGEX, "Check https://example.com/12345678")
 
-    shortcut = build_whatsapp_shortcut()
+    # Self-updater SemVer & trusted-URL security guard tests
+    manifest = build_version_manifest(version, notes)
+    assert re.fullmatch(SEMVER_REGEX, manifest["version"])
+    assert re.fullmatch(TRUSTED_DOWNLOAD_URL_REGEX, manifest["download_url"])
+    assert not re.fullmatch(SEMVER_REGEX, "<html>Hotel Wi-Fi Login</html>")
+    assert not re.fullmatch(SEMVER_REGEX, "")
+    assert not re.fullmatch(
+        TRUSTED_DOWNLOAD_URL_REGEX,
+        "https://evil.example.com/WhatsApp_Smart_Lookup.shortcut",
+    )
+
+    shortcut = build_whatsapp_shortcut(version=version)
     validate_shortcut_structure(shortcut)
     raw_bytes = plistlib.dumps(shortcut, fmt=plistlib.FMT_BINARY)
     reparsed = plistlib.loads(raw_bytes)
@@ -1577,7 +1767,7 @@ def run_tests() -> None:
 
     p_map, v_len, n_map = build_country_maps()
     print(
-        f"ALL FREE-EDITION TESTS PASSED! "
+        f"ALL FREE-EDITION v{version} TESTS PASSED! "
         f"({len(p_map)} prefixes, {len(v_len)} E.164 prefix-length rules, "
         f"{len(n_map)} country-name aliases, "
         f"{len(shortcut['WFWorkflowActions'])} actions, "
@@ -1588,6 +1778,14 @@ def run_tests() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build 100% Free WhatsApp Smart Lookup Apple Shortcut.")
     parser.add_argument("--test", action="store_true", help="Run full unit tests & plist validation.")
+    parser.add_argument("--version", default=DEFAULT_VERSION, help=f"SemVer version (default: {DEFAULT_VERSION}).")
+    parser.add_argument("--notes", default=DEFAULT_RELEASE_NOTES, help="Release notes for version.json.")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("version.json"),
+        help="Path to write synced version.json manifest.",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -1597,16 +1795,23 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.test:
-        run_tests()
+        run_tests(version=args.version, notes=args.notes)
 
-    shortcut = build_whatsapp_shortcut()
+    manifest = build_version_manifest(args.version, args.notes)
+    args.manifest.parent.mkdir(parents=True, exist_ok=True)
+    args.manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    shortcut = build_whatsapp_shortcut(version=args.version)
     validate_shortcut_structure(shortcut)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("wb") as f:
         plistlib.dump(shortcut, f, fmt=plistlib.FMT_BINARY)
 
-    print(f"Generated unsigned free shortcut: {args.output.resolve()} ({args.output.stat().st_size:,} bytes)")
+    print(
+        f"Generated unsigned free shortcut v{args.version}: {args.output.resolve()} "
+        f"({args.output.stat().st_size:,} bytes) + synced {args.manifest.name}"
+    )
     return 0
 
 
